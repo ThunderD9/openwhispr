@@ -88,7 +88,7 @@ function isGlobeLikeHotkey(hotkey) {
 }
 
 function isMouseButtonHotkey(hotkey) {
-  return /^MouseButton[45]$/i.test(hotkey || "");
+  return /^MouseButton[345]$/i.test(hotkey || "");
 }
 
 function isIntlBackslashHotkey(hotkey) {
@@ -677,7 +677,13 @@ class HotkeyManager extends EventEmitter {
       const accelerators = slot.accelerators ?? [];
       for (let i = 0; i < hotkeys.length; i++) {
         const hotkey = hotkeys[i];
-        if (!hotkey || isGlobeLikeHotkey(hotkey) || isMouseButtonHotkey(hotkey)) continue;
+        if (!hotkey || isGlobeLikeHotkey(hotkey)) continue;
+        if (isMouseButtonHotkey(hotkey)) {
+          if (process.platform === "win32") {
+            keys.push(hotkey);
+          }
+          continue;
+        }
         const pushToTalk = slotName === "dictation" && activationMode === "push";
         const usesLinuxListenerOnly =
           process.platform === "linux" && accelerators.length > i && accelerators[i] === null;
@@ -994,6 +1000,12 @@ class HotkeyManager extends EventEmitter {
   _registerSingleHotkey(hotkey, callback, slotName = "dictation") {
     try {
       if (isMouseButtonHotkey(hotkey)) {
+        if (process.platform === "win32") {
+          debugLogger.log(
+            `[HotkeyManager] Mouse button "${hotkey}" set - using Windows native listener`
+          );
+          return { success: true, hotkey, accelerator: null };
+        }
         if (process.platform !== "darwin") {
           return { success: false, hotkey, error: i18nMain.t("hotkey.errors.mouseButtonOnlyMac") };
         }
