@@ -134,23 +134,28 @@ class ParakeetManager {
   _getModelWeightsSize(modelDir) {
     const name = path.basename(modelDir);
     const modelType = getModelType(name);
+    const ggufSize =
+      fs.statSync(path.join(modelDir, "model.gguf"), { throwIfNoEntry: false })?.size || 0;
     if (modelType === "qwen3-asr" || modelType === "cohere-transcribe-v2") {
-      return getRequiredModelFiles(name).reduce(
-        (bytes, file) =>
-          bytes + (fs.statSync(path.join(modelDir, file), { throwIfNoEntry: false })?.size || 0),
-        0
+      return (
+        ggufSize +
+        getRequiredModelFiles(name).reduce(
+          (bytes, file) =>
+            bytes + (fs.statSync(path.join(modelDir, file), { throwIfNoEntry: false })?.size || 0),
+          0
+        )
       );
     }
     for (const file of ["encoder.int8.onnx.data", "encoder.int8.onnx"]) {
       try {
-        return fs.statSync(path.join(modelDir, file)).size;
+        return ggufSize + fs.statSync(path.join(modelDir, file)).size;
       } catch {}
     }
     const coreMlDir = getCoreMlModelDir(modelDir);
     if (fs.existsSync(coreMlDir)) {
-      return this._getDirectorySize(coreMlDir);
+      return ggufSize + this._getDirectorySize(coreMlDir);
     }
-    return 0;
+    return ggufSize;
   }
 
   async _preWarmServer(settings) {

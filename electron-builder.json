@@ -106,6 +106,9 @@
     "**/node_modules/onnxruntime-node/**/*",
     "**/node_modules/onnxruntime-web/**/*",
     "**/node_modules/@napi-rs/keyring/**/*",
+    "**/node_modules/transcribe-cpp/**/*",
+    "**/node_modules/@transcribe-cpp/**/*",
+    "**/node_modules/koffi/**/*",
     "src/workers/**/*"
   ],
   "extraResources": [

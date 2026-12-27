@@ -17,6 +17,7 @@ const { createAbortError } = require("./abortError");
 const ParakeetWsServer = require("./parakeetWsServer");
 const ParakeetCoreMlServer = require("./parakeetCoreMlServer");
 const CohereOnnxServer = require("./cohereOnnxServer");
+const TranscribeGpuServer = require("./transcribeGpuServer");
 const {
   isAppleSiliconMac,
   getCoreMlModelSpec,
@@ -79,6 +80,8 @@ class ParakeetServerManager {
     this.wsServer = new ParakeetWsServer();
     this.coreMlServer = new ParakeetCoreMlServer();
     this.cohereOnnxServer = new CohereOnnxServer();
+    this.transcribeGpuServer = new TranscribeGpuServer();
+    this.transcribeGpuFailed = false;
     this.stopController = new AbortController();
     this.dictionaryProvider = () => [];
     this.hotwordsRefreshTimer = null;
@@ -87,6 +90,29 @@ class ParakeetServerManager {
 
   shouldUseCohereOnnx(modelName) {
     return getModelType(modelName) === "cohere-transcribe-v2";
+  }
+
+  hasGpuModel(modelName, fileExists = fs.existsSync) {
+    if (!modelName || getModelRuntime(modelName) !== "offline") return false;
+    if (!this.transcribeGpuServer.isAvailable()) return false;
+    const modelDir = path.join(this.getModelsDir(), modelName);
+    return this.transcribeGpuServer.hasGpuModel(modelDir, fileExists);
+  }
+
+  shouldUseTranscribeGpu(modelName) {
+    return !this.transcribeGpuFailed && this.hasGpuModel(modelName);
+  }
+
+  hasStandardModelFiles(modelName, fileExists = fs.existsSync) {
+    const modelDir = path.join(this.getModelsDir(), modelName);
+    if (
+      isAppleSiliconMac() &&
+      this.coreMlServer.isAvailable() &&
+      isCoreMlBundleDownloaded(modelName, modelDir)
+    ) {
+      return true;
+    }
+    return getRequiredModelFiles(modelName).every((file) => fileExists(path.join(modelDir, file)));
   }
 
   isCoreMlDownloaded(modelName) {
@@ -187,6 +213,9 @@ class ParakeetServerManager {
   }
 
   isAvailable(runtime, modelName) {
+    if (modelName && this.shouldUseTranscribeGpu(modelName)) {
+      return true;
+    }
     if (modelName && this.shouldUseCohereOnnx(modelName)) {
       return this.cohereOnnxServer.isAvailable();
     }
@@ -195,7 +224,11 @@ class ParakeetServerManager {
   }
 
   hasAnyWsBinary() {
-    return this.wsServer.hasAnyWsBinary() || this.coreMlServer.isAvailable();
+    return (
+      this.wsServer.hasAnyWsBinary() ||
+      this.coreMlServer.isAvailable() ||
+      this.transcribeGpuServer.isAvailable()
+    );
   }
 
   getModelsDir() {
@@ -203,15 +236,8 @@ class ParakeetServerManager {
   }
 
   isModelDownloaded(modelName, fileExists = fs.existsSync) {
-    const modelDir = path.join(this.getModelsDir(), modelName);
-    if (
-      isAppleSiliconMac() &&
-      this.coreMlServer.isAvailable() &&
-      isCoreMlBundleDownloaded(modelName, modelDir)
-    ) {
-      return true;
-    }
-    return getRequiredModelFiles(modelName).every((file) => fileExists(path.join(modelDir, file)));
+    if (this.hasGpuModel(modelName, fileExists)) return true;
+    return this.hasStandardModelFiles(modelName, fileExists);
   }
 
   async _ensureWav(audioBuffer, { signal } = {}) {
@@ -281,33 +307,78 @@ class ParakeetServerManager {
     // An already-cancelled upload skips the ffmpeg conversion entirely.
     throwIfAborted();
 
-    const useCohereOnnx = this.shouldUseCohereOnnx(modelName);
-    const useCoreMl = !useCohereOnnx && this.shouldUseCoreMl(modelName);
+    let useTranscribeGpu = this.shouldUseTranscribeGpu(modelName);
+    const useCohereOnnx = !useTranscribeGpu && this.shouldUseCohereOnnx(modelName);
+    const useCoreMl = !useTranscribeGpu && !useCohereOnnx && this.shouldUseCoreMl(modelName);
     const supportsWindowReuse = useCoreMl && getCoreMlModelSpec(modelName)?.version !== "unified";
     if (cacheOnly && (!supportsWindowReuse || this.coreMlServer.activeTranscriptions.size > 0)) {
       return { text: "", elapsed: 0, skipped: !supportsWindowReuse };
     }
-    const activeServer = useCohereOnnx
-      ? this.cohereOnnxServer
-      : useCoreMl
-        ? this.coreMlServer
-        : this.wsServer;
+    let activeServer = useTranscribeGpu
+      ? this.transcribeGpuServer
+      : useCohereOnnx
+        ? this.cohereOnnxServer
+        : useCoreMl
+          ? this.coreMlServer
+          : this.wsServer;
     if (activeServer?.stopSignal) {
       effectiveSignal = effectiveSignal
         ? AbortSignal.any([effectiveSignal, activeServer.stopSignal])
         : activeServer.stopSignal;
     }
-    const releaseTranscription = activeServer.reserveTranscription();
+    let releaseTranscription = activeServer.reserveTranscription();
     try {
       const wavBuffer = await this._ensureWav(audioBuffer, { signal: effectiveSignal });
       throwIfAborted();
       const runtime = getModelRuntime(modelName);
-      if (useCohereOnnx) {
+      if (useTranscribeGpu) {
+        if (this.wsServer.process || this.wsServer.startupPromise) await this.wsServer.stop();
+        if (this.coreMlServer.process || this.coreMlServer.startupPromise)
+          await this.coreMlServer.stop();
+        if (
+          this.cohereOnnxServer.child ||
+          this.cohereOnnxServer.startupPromise ||
+          this.cohereOnnxServer.stoppingPromise
+        )
+          await this.cohereOnnxServer.stop();
+        try {
+          await this.transcribeGpuServer.start(modelName, modelDir);
+        } catch (gpuError) {
+          throwIfAborted();
+          if (!this.hasStandardModelFiles(modelName)) throw gpuError;
+          debugLogger.warn("Vulkan GGUF server failed to start; falling back to CPU", {
+            modelName,
+            error: gpuError.message,
+          });
+          this.transcribeGpuFailed = true;
+          useTranscribeGpu = false;
+          releaseTranscription();
+          const fallbackCohere = this.shouldUseCohereOnnx(modelName);
+          activeServer = fallbackCohere ? this.cohereOnnxServer : this.wsServer;
+          releaseTranscription = activeServer.reserveTranscription();
+          if (fallbackCohere) {
+            await this.cohereOnnxServer.start(modelName, modelDir);
+          } else {
+            await this.wsServer.start(
+              modelName,
+              modelDir,
+              runtime,
+              resolveModelLanguage(modelName, language),
+              this._hotwordsFor(modelName),
+              { transcription: releaseTranscription }
+            );
+          }
+        }
+      } else if (useCohereOnnx) {
+        if (this.transcribeGpuServer.child || this.transcribeGpuServer.startupPromise)
+          await this.transcribeGpuServer.stop();
         if (this.wsServer.process || this.wsServer.startupPromise) await this.wsServer.stop();
         if (this.coreMlServer.process || this.coreMlServer.startupPromise)
           await this.coreMlServer.stop();
         await this.cohereOnnxServer.start(modelName, modelDir);
       } else if (useCoreMl) {
+        if (this.transcribeGpuServer.child || this.transcribeGpuServer.startupPromise)
+          await this.transcribeGpuServer.stop();
         if (this.wsServer.process || this.wsServer.startupPromise) await this.wsServer.stop();
         if (
           this.cohereOnnxServer.child ||
@@ -317,6 +388,8 @@ class ParakeetServerManager {
           await this.cohereOnnxServer.stop();
         await this.coreMlServer.start(modelName, getCoreMlModelDir(modelDir));
       } else {
+        if (this.transcribeGpuServer.child || this.transcribeGpuServer.startupPromise)
+          await this.transcribeGpuServer.stop();
         if (this.coreMlServer.process || this.coreMlServer.startupPromise)
           await this.coreMlServer.stop();
         if (
@@ -370,7 +443,13 @@ class ParakeetServerManager {
       debugLogger.debug("Parakeet audio analysis", {
         durationSeconds,
         rms,
-        backend: useCohereOnnx ? "onnx-runtime" : useCoreMl ? "coreml-ane" : "sherpa-onnx",
+        backend: useTranscribeGpu
+          ? "transcribe-vulkan"
+          : useCohereOnnx
+            ? "onnx-runtime"
+            : useCoreMl
+              ? "coreml-ane"
+              : "sherpa-onnx",
       });
       if (rms < SILENCE_RMS_THRESHOLD) {
         return { text: "", elapsed: 0 };
@@ -387,7 +466,7 @@ class ParakeetServerManager {
       const segments = splitAtPauses(samples, { sampleRate: SAMPLE_RATE, maxSegmentSeconds });
       const transcribeOpts = useCoreMl
         ? { signal: effectiveSignal, language, includeTimings, session, closeSession }
-        : useCohereOnnx
+        : useTranscribeGpu || activeServer === this.cohereOnnxServer
           ? { signal: effectiveSignal, language }
           : { signal: effectiveSignal };
 
@@ -494,6 +573,31 @@ class ParakeetServerManager {
     const runtime = getModelRuntime(modelName);
     const modelDir = path.join(this.getModelsDir(), modelName);
 
+    if (this.shouldUseTranscribeGpu(modelName)) {
+      try {
+        if (this.wsServer.process || this.wsServer.startupPromise) await this.wsServer.stop();
+        if (this.coreMlServer.process || this.coreMlServer.startupPromise)
+          await this.coreMlServer.stop();
+        if (
+          this.cohereOnnxServer.child ||
+          this.cohereOnnxServer.startupPromise ||
+          this.cohereOnnxServer.stoppingPromise
+        )
+          await this.cohereOnnxServer.stop();
+        await this.transcribeGpuServer.start(modelName, modelDir);
+        return { success: true, port: null, backend: this.transcribeGpuServer.backendLabel };
+      } catch (error) {
+        debugLogger.warn("Failed to start Vulkan GGUF worker; checking CPU fallback", {
+          modelName,
+          error: error.message,
+        });
+        if (!this.hasStandardModelFiles(modelName)) {
+          return { success: false, reason: error.message, code: error.code };
+        }
+        this.transcribeGpuFailed = true;
+      }
+    }
+
     if (this.shouldUseCohereOnnx(modelName)) {
       if (!this.cohereOnnxServer.isAvailable()) {
         return {
@@ -573,6 +677,7 @@ class ParakeetServerManager {
     clearTimeout(this.coreMlReloadTimer);
     this.coreMlReloadTimer = null;
     await Promise.all([
+      this.transcribeGpuServer.stop(),
       this.wsServer.stop(),
       this.coreMlServer.stop(),
       this.cohereOnnxServer.stop(),
@@ -580,6 +685,12 @@ class ParakeetServerManager {
   }
 
   getServerStatus() {
+    if (
+      (this.transcribeGpuServer.ready && this.transcribeGpuServer.child !== null) ||
+      this.transcribeGpuServer.startupPromise !== null
+    ) {
+      return this.transcribeGpuServer.getStatus();
+    }
     if (
       (this.cohereOnnxServer.ready && this.cohereOnnxServer.child !== null) ||
       this.cohereOnnxServer.startupPromise !== null
